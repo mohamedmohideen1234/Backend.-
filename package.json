@@ -1,0 +1,26 @@
+{
+  "name": "rapidgo-backend",
+  "version": "1.0.0",
+  "description": "Node.js + Express backend API for the RapidGo Bike, Auto & Car ride-booking app (₹10/km).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "keywords": [
+    "rapidgo",
+    "rapido",
+    "ride-booking",
+    "express",
+    "pwa",
+    "nodejs"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  }
+}
