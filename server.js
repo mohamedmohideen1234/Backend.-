@@ -1028,4 +1028,3 @@ app.listen(PORT, '0.0.0.0', () => {
   addLog('INFO', 'SERVER_STARTED', `RapidGo backend running on http://localhost:${PORT} (Admin: /admin)`);
   pollTelegramUpdates();
 });
-
