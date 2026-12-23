@@ -35,11 +35,23 @@ const LOGS_FILE = path.join(DATA_DIR, 'logs.json');
 const MAX_LOGS = 500;
 const VALID_STATUSES = ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'];
 
-app.use(cors());
+app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
+app.options('*', cors());
 app.use(express.json({ limit: '1mb' }));
 
-// Serve storefront files (index.html, manifest.json, sw.js) from the project root
+// Serve storefront index.html with no-store so browsers always load the latest version
+app.get(['/', '/index.html'], (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rootIndex = path.join(__dirname, 'index.html');
+  const publicIndex = path.join(__dirname, 'public', 'index.html');
+  if (fs.existsSync(rootIndex)) return res.sendFile(rootIndex);
+  if (fs.existsSync(publicIndex)) return res.sendFile(publicIndex);
+  return res.status(404).send('index.html not found. Place index.html in project root.');
+});
+
+// Serve static assets from project root and public/ if present
 app.use(express.static(__dirname));
+app.use(express.static(path.join(__dirname, 'public')));
 
 // Ensure data directory and JSON files exist
 function ensureStorage() {
@@ -1028,3 +1040,4 @@ app.listen(PORT, '0.0.0.0', () => {
   addLog('INFO', 'SERVER_STARTED', `RapidGo backend running on http://localhost:${PORT} (Admin: /admin)`);
   pollTelegramUpdates();
 });
+
