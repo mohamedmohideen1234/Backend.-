@@ -1,20 +1,29 @@
 
+require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-const RATE_PER_KM = 10;
 
-// Local JSON file storage (no external database required)
-const DATA_DIR = path.join(__dirname, 'data');
-const STORE_PATH = path.join(DATA_DIR, 'store.json');
+// ---------- Environment Configuration ----------
+const PORT = Number(process.env.PORT) || 3000;
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const RATE_PER_KM = Number(process.env.FARE_RATE_PER_KM) || 10;
+const CURRENCY = process.env.CURRENCY || 'INR';
+const ROAD_DISTANCE_FACTOR = Number(process.env.ROAD_DISTANCE_FACTOR) || 1.28;
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || './data');
+const STORE_PATH = path.join(DATA_DIR, process.env.STORE_FILE || 'store.json');
+const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY || '';
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 // Middleware
-app.use(cors());
+app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json());
 app.use(express.static(PUBLIC_DIR));
 
@@ -50,6 +59,88 @@ const CAPTAINS = [
 
 const ALLOWED_STATUSES = ['confirmed', 'arriving', 'in_progress', 'completed', 'cancelled'];
 
+// ---------- Telegram Notification Helpers ----------
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isTelegramConfigured() {
+  return Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+}
+
+async function sendTelegramMessage(htmlText) {
+  if (!isTelegramConfigured()) {
+    return { sent: false, reason: 'TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set in .env' };
+  }
+
+  const endpoint = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+        text: htmlText,
+        parse_mode: 'HTML',
+        disable_web_page_preview: false
+      })
+    });
+
+    const data = await response.json();
+    if (!response.ok || !data.ok) {
+      console.error('Telegram API error:', data.description || response.statusText);
+      return { sent: false, reason: data.description || 'Telegram API rejected message' };
+    }
+    return { sent: true, messageId: data.result?.message_id };
+  } catch (err) {
+    console.error('Telegram network error:', err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+function formatRideTelegramMessage(ride) {
+  const comforts = ride.customer.comforts.length
+    ? ride.customer.comforts.map(escapeHtml).join(', ')
+    : 'None';
+
+  return [
+    `⚡ <b>New RapidGo Ride Order!</b>`,
+    ``,
+    `🆔 <b>Ride ID:</b> <code>${escapeHtml(ride.id)}</code>  |  🔐 <b>OTP:</b> <code>${escapeHtml(ride.otp)}</code>`,
+    `👤 <b>Customer:</b> ${escapeHtml(ride.customer.name)}`,
+    `📞 <b>Phone:</b> +91 ${escapeHtml(ride.customer.phone)}`,
+    ride.customer.email ? `📧 <b>Email:</b> ${escapeHtml(ride.customer.email)}` : null,
+    `✨ <b>Comfort:</b> ${comforts}`,
+    ``,
+    `🚘 <b>Vehicle:</b> ${escapeHtml(ride.vehicle.category)} — ${escapeHtml(ride.vehicle.name)}`,
+    `👨‍✈️ <b>Captain:</b> ${escapeHtml(ride.captain.name)} (${escapeHtml(ride.captain.plate)})`,
+    ``,
+    `📍 <b>Pickup:</b> ${escapeHtml(ride.pickup.name)}`,
+    `🏁 <b>Drop:</b> ${escapeHtml(ride.drop.name)}`,
+    ride.landmark ? `📝 <b>Note:</b> ${escapeHtml(ride.landmark)}` : null,
+    `📏 <b>Distance:</b> ${ride.distanceKm.toFixed(1)} km`,
+    `💰 <b>Fare:</b> ₹${ride.totalFare} (₹${ride.ratePerKm}/km) • ETA ~${ride.etaMins} min`,
+    ``,
+    `<a href="${escapeHtml(ride.googleMapsUrl)}">🗺 Open Route in Google Maps</a>`
+  ].filter((line) => line !== null).join('\n');
+}
+
+function formatFeedbackTelegramMessage(entry) {
+  const stars = '★'.repeat(entry.rating) + '☆'.repeat(5 - entry.rating);
+  return [
+    `⭐ <b>New RapidGo Feedback</b>`,
+    `👤 <b>Customer:</b> ${escapeHtml(entry.name)}`,
+    `🌟 <b>Rating:</b> ${stars} (${entry.rating}/5)`,
+    entry.vehicle ? `🚘 <b>Vehicle:</b> ${escapeHtml(entry.vehicle)}` : null,
+    entry.route ? `📍 <b>Route:</b> ${escapeHtml(entry.route)} (₹${entry.fare})` : null,
+    entry.tags.length ? `🏷 <b>Tags:</b> ${entry.tags.map(escapeHtml).join(', ')}` : null,
+    entry.comment ? `💬 <b>Comment:</b> ${escapeHtml(entry.comment)}` : null
+  ].filter((line) => line !== null).join('\n');
+}
+
 // ---------- Persistence Helpers ----------
 function ensureStore() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -82,7 +173,7 @@ function haversineKm(a, b) {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
   const straight = 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
-  return Math.max(1.0, Math.round(straight * 1.28 * 10) / 10);
+  return Math.max(1.0, Math.round(straight * ROAD_DISTANCE_FACTOR * 10) / 10);
 }
 
 function calculateFareDetails(pickup, drop, vehicle, distanceOverride = null) {
@@ -101,7 +192,7 @@ function calculateFareDetails(pickup, drop, vehicle, distanceOverride = null) {
     distanceKm,
     ratePerKm: RATE_PER_KM,
     totalFare,
-    currency: 'INR',
+    currency: CURRENCY,
     etaMins
   };
 }
@@ -121,10 +212,25 @@ function pickCaptain() {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
+    env: NODE_ENV,
     service: 'RapidGo API',
     ratePerKm: RATE_PER_KM,
+    currency: CURRENCY,
+    googleMapsKeyConfigured: Boolean(GOOGLE_MAPS_API_KEY),
+    telegramConfigured: isTelegramConfigured(),
     timestamp: new Date().toISOString()
   });
+});
+
+// Test Telegram connection
+app.post('/api/telegram/test', async (req, res) => {
+  const result = await sendTelegramMessage(
+    `✅ <b>RapidGo Telegram Connected!</b>\nYour bot is ready to receive live ride orders and feedback.`
+  );
+  if (!result.sent) {
+    return res.status(400).json({ ok: false, error: result.reason });
+  }
+  res.json({ ok: true, message: 'Test message sent to Telegram.', messageId: result.messageId });
 });
 
 // Get all Chennai pickup/drop locations
@@ -138,10 +244,10 @@ app.get('/api/vehicles', (req, res) => {
   const filtered = category && category !== 'All'
     ? VEHICLES.filter((v) => v.category.toLowerCase() === String(category).toLowerCase())
     : VEHICLES;
-  res.json({ count: filtered.length, ratePerKm: RATE_PER_KM, vehicles: filtered });
+  res.json({ count: filtered.length, ratePerKm: RATE_PER_KM, currency: CURRENCY, vehicles: filtered });
 });
 
-// Estimate fare at ₹10 per km
+// Estimate fare at configured rate per km
 app.post('/api/fare/estimate', (req, res) => {
   const { pickupId, dropId, vehicleId, distanceOverride } = req.body || {};
 
@@ -168,8 +274,8 @@ app.post('/api/fare/estimate', (req, res) => {
   });
 });
 
-// Book a new ride
-app.post('/api/rides', (req, res) => {
+// Book a new ride + send Telegram notification
+app.post('/api/rides', async (req, res) => {
   const {
     customer,
     vehicleId,
@@ -230,9 +336,13 @@ app.post('/api/rides', (req, res) => {
   store.rides.push(ride);
   writeStore(store);
 
+  const telegramResult = await sendTelegramMessage(formatRideTelegramMessage(ride));
+
   res.status(201).json({
     message: 'Ride confirmed successfully.',
-    ride
+    ride,
+    telegramNotified: telegramResult.sent,
+    telegramError: telegramResult.sent ? null : telegramResult.reason
   });
 });
 
@@ -273,8 +383,8 @@ app.patch('/api/rides/:id/status', (req, res) => {
   res.json({ message: 'Ride status updated.', ride });
 });
 
-// Submit customer feedback
-app.post('/api/feedback', (req, res) => {
+// Submit customer feedback + send Telegram alert
+app.post('/api/feedback', async (req, res) => {
   const {
     rideId = null,
     name = 'Guest Rider',
@@ -308,9 +418,12 @@ app.post('/api/feedback', (req, res) => {
   store.feedback.push(entry);
   writeStore(store);
 
+  const telegramResult = await sendTelegramMessage(formatFeedbackTelegramMessage(entry));
+
   res.status(201).json({
     message: 'Feedback submitted. Thank you for riding with RapidGo!',
-    feedback: entry
+    feedback: entry,
+    telegramNotified: telegramResult.sent
   });
 });
 
@@ -329,6 +442,15 @@ app.get('/api/feedback', (req, res) => {
   });
 });
 
+// Admin Dashboard route
+app.get('/admin', (req, res) => {
+  const adminFile = path.join(PUBLIC_DIR, 'admin.html');
+  if (fs.existsSync(adminFile)) {
+    return res.sendFile(adminFile);
+  }
+  res.status(404).send('admin.html not found in ./public');
+});
+
 // Fallback for SPA / PWA frontend
 app.get('*', (req, res) => {
   const indexFile = path.join(PUBLIC_DIR, 'index.html');
@@ -336,9 +458,11 @@ app.get('*', (req, res) => {
     return res.sendFile(indexFile);
   }
   res.json({
-    message: 'RapidGo API is running. Place your frontend files (index.html, manifest.json, sw.js) inside the ./public folder.',
+    message: 'RapidGo API is running. Place your frontend files inside ./public.',
+    telegramConfigured: isTelegramConfigured(),
     endpoints: [
       'GET  /api/health',
+      'POST /api/telegram/test',
       'GET  /api/locations',
       'GET  /api/vehicles?category=Bike|Auto|Car',
       'POST /api/fare/estimate',
@@ -355,6 +479,8 @@ app.get('*', (req, res) => {
 // ---------- Start Server ----------
 app.listen(PORT, () => {
   ensureStore();
-  console.log(`RapidGo server running at http://localhost:${PORT}`);
-  console.log(`Fare rate: ₹${RATE_PER_KM}/km | API ready at http://localhost:${PORT}/api/health`);
+  console.log(`[${NODE_ENV}] RapidGo server running at http://localhost:${PORT}`);
+  console.log(`Admin dashboard: http://localhost:${PORT}/admin`);
+  console.log(`Telegram alerts: ${isTelegramConfigured() ? 'ENABLED' : 'NOT CONFIGURED (set TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in .env)'}`);
 });
+
